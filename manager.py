@@ -2,6 +2,7 @@ import os, sys, threading, queue, subprocess
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
+import json, tempfile
 import catalog as c
 import orca_host
 from providers import Provider
@@ -10,6 +11,28 @@ def reveal(path):
     if sys.platform=="win32": os.startfile(path)
     else: subprocess.Popen(["open" if sys.platform=="darwin" else "xdg-open",str(path)])
 
+def profile_override(raw, values):
+    marker=b"\n# Plugin Locale: dsh-context\n"
+    header=b'- id: dsh-russian-lang\n  name: "@goodandready/dsh-russian-lang"\n  config:\n    overrides: '
+    before,match,tail=raw.partition(marker)
+    c.check(b"dsh-russian-lang" not in before,"Уже есть настройки русского пакета. Проверь конфигурацию вручную.")
+    if match:
+        c.check(tail.startswith(header),"Блок настроек изменился")
+        line,sep,rest=tail[len(header):].partition(b"\n")
+        existing=json.loads(line)
+        c.check(isinstance(existing,dict) and all(k.startswith("dsh-context.") for k in existing),
+                "В блоке найдены сторонние настройки")
+        c.check(marker not in rest and b"dsh-russian-lang" not in rest,"Найдены повторные настройки")
+    else:
+        rest=b""
+    overrides={c.DSH+"."+k:v for k,v in values.items()}
+    return before+marker+header+json.dumps(overrides,ensure_ascii=True).encode()+b"\n"+rest
+
+def replace_bytes(path,content):
+    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as tmp:
+        tmp.write(content)
+    os.replace(tmp.name,path)
+
 def overlay(project):
     c.check(project.key==c.DSH and project.lang=="ru","Для установки словаря нужен DSH Context и язык ru")
     home=project.path.parents[3]
@@ -17,11 +40,26 @@ def overlay(project):
     target=home/"locales/ru/plugin-locale-context.json"
     values={k:v for k,v in project.dst.items() if k in project.entries and project.entries[k]["source"]==project.src[k]}
     c.check(values,"Сначала сохрани собственные переводы")
+    profile=project.path.parents[1]/"cordis.patch.yml"
+    raw=profile.read_bytes()
+    updated=profile_override(raw,values)
+    original=target.read_bytes() if target.exists() else None
     if target.exists():
         prev=c.read(target)
         c.check(list(prev)==[c.DSH],"Файл занят другим словарём")
         c.write(target.with_suffix(".bak"),prev)
+    c.check(profile.read_bytes()==raw,"Профиль изменился, открой заново")
+    if updated!=raw:
+        replace_bytes(profile.with_name("cordis.patch.yml.plugin-locale.bak"),raw)
     c.write(target,{c.DSH:values})
+    try:
+        if updated!=raw:
+            c.check(profile.read_bytes()==raw,"Профиль изменился")
+            replace_bytes(profile,updated)
+    except Exception:
+        if original is None: target.unlink()
+        else: replace_bytes(target,original)
+        raise
     return target
 
 class App:
@@ -208,7 +246,7 @@ class App:
         p=self.current()
         c.check(not self.pending and not self.job and p.lang=="ru" and p.key==c.DSH and c.paths().get(c.DSH)==p.path,
                 "Только для установленного DSH Context с языком ru. Заверши редактирование пакета.")
-        if messagebox.askyesno("DSH Context","Записать сохранённые правки в пользовательский словарь DSH Russian Lang?"):
+        if messagebox.askyesno("DSH Context","Записать сохранённые правки в словарь и управляемый блок профиля DSH Russian Lang?"):
             self.status.config(text=str(overlay(p)))
 
     def api(self,do):

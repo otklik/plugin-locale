@@ -24,6 +24,17 @@ class Endpoint(BaseHTTPRequestHandler):
         self.send({"/v1/chat/completions":{"choices":[{"message":msg}]},"/api/chat":{"message":msg}}[self.path])
 
 class Test(unittest.TestCase):
+    def test_profile(self):
+        from manager import profile_override
+        base=b"- id: locale\n  config: {preference: ru}\n"
+        val={"tab.context":"Контекст"}
+        raw=profile_override(base,val)
+        self.assertTrue(raw.startswith(base))
+        self.assertEqual(raw,profile_override(raw,val))
+        tail=b"- id: other\n"
+        self.assertTrue(profile_override(raw+tail,{"tab.context":"Контекст!"}).endswith(tail))
+        with self.assertRaises(ValueError): profile_override(b"- id: dsh-russian-lang",val)
+
     def test_servers(self):
         with ThreadingHTTPServer(("127.0.0.1",0),Endpoint) as srv:
             threading.Thread(target=srv.serve_forever,daemon=True).start()

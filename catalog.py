@@ -45,10 +45,12 @@ def segment(s,start,end):
     check(s.count(start)==1 and end in s.split(start)[1],"Структура словаря изменилась")
     return s.split(start)[1].split(end,1)[0]
 
-def extract(key,path):
+def extract(key,path,language="en"):
     if key==DSH:
         src=(path/"lib/client.js").read_text("utf8")
-        body=segment(src,'},en:{"tab.context":','},es:{"tab.context"')
+        bounds={"en":("en","es"),"ru":("ru","zh")}
+        lang,nxt=bounds[language]
+        body=segment(src,'},'+lang+':{"tab.context":','},'+nxt+':{"tab.context"')
         body='"tab.context":'+body
         pat=re.compile(r'(?:"([\w.-]+)"|(\w+)):\x60((?:\\.|[^\x60\\])*)\x60(?:,|$)',re.S)
         rows={}
@@ -90,10 +92,13 @@ class Project:
         self.dst={}
         dictionary=read(ROOT/"ru.json") if lang=="ru" else {}
         if key==DSH and lang=="ru":
+            if '},ru:{"tab.context":' in (path/"lib/client.js").read_text("utf8"):
+                native=extract(key,path,"ru")
+                self.dst.update({k:v for k,v in native.items() if k in self.src and valid(self.src[k],v)})
             folder=path.parent/"@goodandready/dsh-russian-lang/lib/locales/plugins"
             for f in folder.glob("*-dsh-context.json"):
                 for k,v in read(f).get(key,{}).items():
-                    if k in self.src and valid(self.src[k],v): self.dst[k]=v
+                    if k in self.src and k not in self.dst and valid(self.src[k],v): self.dst[k]=v
         for k,s in self.src.items():
             entry=self.entries.get(k,{})
             if entry.get("source")==s and valid(s,entry.get("target")):
