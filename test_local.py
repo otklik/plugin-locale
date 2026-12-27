@@ -20,7 +20,10 @@ class Endpoint(BaseHTTPRequestHandler):
     def do_POST(self):
         body=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert json.loads(body["messages"][1]["content"])=={"k":"Hello {n}"}
-        msg={"content":json.dumps({"k":"Bonjour {n}" if body["model"]=="test" else "Bonjour"})}
+        if body["model"]=="fenced":
+            msg={"content":"```json\n"+json.dumps({"k":"Привет {n}"})+"\n```"}
+        else:
+            msg={"content":json.dumps({"k":"Bonjour {n}" if body["model"]=="test" else "Bonjour"})}
         self.send({"/v1/chat/completions":{"choices":[{"message":msg}]},"/api/chat":{"message":msg}}[self.path])
 
 class Test(unittest.TestCase):
@@ -33,6 +36,9 @@ class Test(unittest.TestCase):
         self.assertEqual(raw,profile_override(raw,val))
         tail=b"- id: other\n"
         self.assertTrue(profile_override(raw+tail,{"tab.context":"Контекст!"}).endswith(tail))
+        multi=profile_override(raw,{"dsh-obsidian.title":"Obsidian"},namespaces=["dsh-obsidian"])
+        self.assertIn(b"dsh-context.tab.context",multi)
+        self.assertIn(b"dsh-obsidian.title",multi)
         with self.assertRaises(ValueError): profile_override(b"- id: dsh-russian-lang",val)
 
     def test_servers(self):
@@ -43,6 +49,7 @@ class Test(unittest.TestCase):
                     api=Provider(kind,"http://127.0.0.1:"+str(srv.server_port)+url)
                     self.assertEqual(api.models(),["test"])
                     self.assertEqual(api.translate("test","fr",{"k":"Hello {n}"}),{"k":"Bonjour {n}"})
+                    self.assertEqual(api.translate("fenced","ru",{"k":"Hello {n}"},context={"plugin":"demo","host":"orca","glossary":{"Hello":"Привет"}}),{"k":"Привет {n}"})
                     with self.assertRaises(ValueError):api.translate("bad","fr",{"k":"Hello {n}"})
             finally:srv.shutdown()
 
@@ -83,12 +90,39 @@ class Test(unittest.TestCase):
                 items[key]["status"]="running"
             class Fake:
                 path=Path(d)
+                host="orca"
                 def build(self):return c.DATA/"builds"/key/"ru"
             project=Fake()
             project.key=key
             with patch.object(c,"paths",return_value={key:project.path}),patch.object(orca_host,"listing",return_value=items),patch.object(orca_host,"call",side_effect=call),patch.object(orca_host,"confirm_call",side_effect=action):
                 with self.assertRaisesRegex(ValueError,"cancel"):orca_host.preview(project,lambda _:True)
                 self.assertEqual(items[key]["status"],"running")
+                self.assertFalse(orca_host.state(key).exists())
+
+    def test_same_key_orca_preview_and_restore(self):
+        with tempfile.TemporaryDirectory() as d,patch.object(c,"DATA",Path(d)):
+            key="stablyai.orca-docx"
+            items={key:{"isDev":False,"status":"idle"}}
+            def call(*args):
+                if args[0]=="inspect":return dict(valid=True,plugin={"pluginKey":key})
+                if args[0]=="disable":items[key]["status"]="disabled"
+                if args[0]=="dev" and args[1]=="unload":items[key]={"isDev":False,"status":"disabled"}
+            def action(args,ask):
+                if args[0]=="dev":items[key]={"isDev":True,"status":"idle"}
+                elif args[0]=="enable":items[key]={"isDev":False,"status":"idle"}
+            class Fake:
+                path=Path(d)
+                host="orca"
+                def build(self):return c.DATA/"builds"/key/"ru"
+            project=Fake()
+            project.key=key
+            with patch.object(c,"paths",return_value={key:project.path}),patch.object(orca_host,"listing",return_value=items),patch.object(orca_host,"call",side_effect=call),patch.object(orca_host,"confirm_call",side_effect=action):
+                orca_host.preview(project,lambda _:True)
+                self.assertTrue(items[key]["isDev"])
+                self.assertTrue(orca_host.state(key).exists())
+                orca_host.restore(key,lambda _:True)
+                self.assertFalse(items[key]["isDev"])
+                self.assertEqual(items[key]["status"],"idle")
                 self.assertFalse(orca_host.state(key).exists())
 
 if __name__=="__main__":unittest.main()

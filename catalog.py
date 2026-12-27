@@ -27,15 +27,8 @@ def locale(code):
     return code
 
 def paths():
-    base=Path(os.environ.get("ORCA_PLUGINS",Path(os.environ.get("APPDATA",Path.home()/".config"))/"orca/plugins"))
-    d=Path(os.environ.get("DSH_HOME",Path.home()/".dsh"))/"profiles"/os.environ.get("DSH_PROFILE","desktop")/"node_modules"
-    result={}
-    if (base/"plugins.lock.json").exists():
-        for key,row in read(base/"plugins.lock.json")["plugins"].items():
-            if key in (METER,SKILL) and re.fullmatch("[a-f0-9]{64}",row["contentHash"]):
-                result[key]=base/key/row["contentHash"]
-    if (d/DSH/"package.json").exists(): result[DSH]=d/DSH
-    return result
+    from adapters import installed
+    return installed()
 
 def once(s,old,new):
     check(s.count(old)==1,"Формат плагина изменился. Не найден уникальный фрагмент "+old[:38])
@@ -81,29 +74,36 @@ def valid(src,dst):
 
 class Project:
     def __init__(self,key,path,lang):
-        check(key in SUPPORTED,"Нет адаптера")
+        check(re.fullmatch(r"(?:@[\w-]+/)?[\w.-]+",key) and key not in (".",".."),"Некорректное имя")
         self.key,self.path,self.lang=key,path.resolve(),locale(lang)
-        self.manifest="package.json" if key==DSH else "orca-plugin.json"
+        self.manifest="orca-plugin.json" if (path/"orca-plugin.json").is_file() else "package.json"
         m=read(path/self.manifest)
         self.version=m['version']
-        self.src=extract(key,path)
+        self.host="orca" if self.manifest=="orca-plugin.json" else "dsh"
+        native={}
+        if key in SUPPORTED:self.src=extract(key,path)
+        else:
+            import adapters
+            self.src,native,_,self.host=adapters.plan(key,path)
         self.file=DATA/key/(lang+".json")
         self.entries=read(self.file) if self.file.exists() else {}
-        self.dst={}
+        self.native=native.copy() if lang=="ru" else {}
+        self.dst=self.native.copy()
         dictionary=read(ROOT/"ru.json") if lang=="ru" else {}
         if key==DSH and lang=="ru":
             if '},ru:{"tab.context":' in (path/"lib/client.js").read_text("utf8"):
                 native=extract(key,path,"ru")
-                self.dst.update({k:v for k,v in native.items() if k in self.src and valid(self.src[k],v)})
+                self.native.update({k:v for k,v in native.items() if k in self.src and valid(self.src[k],v)})
             folder=path.parent/"@goodandready/dsh-russian-lang/lib/locales/plugins"
             for f in folder.glob("*-dsh-context.json"):
                 for k,v in read(f).get(key,{}).items():
-                    if k in self.src and k not in self.dst and valid(self.src[k],v): self.dst[k]=v
+                    if k in self.src and k not in self.native and valid(self.src[k],v): self.native[k]=v
+            self.dst=self.native.copy()
         for k,s in self.src.items():
             entry=self.entries.get(k,{})
             if entry.get("source")==s and valid(s,entry.get("target")):
                 self.dst[k]=entry["target"]
-            elif k not in self.entries and valid(s,dictionary.get(s)): self.dst[k]=dictionary[s]
+            elif k not in self.entries and k not in self.dst and valid(s,dictionary.get(s)): self.dst[k]=dictionary[s]
 
     def save(self,pairs):
         for k,v in pairs.items():
@@ -116,7 +116,7 @@ class Project:
 
     def build(self):
         check(self.dst,"Нет переведённых строк")
-        check(extract(self.key,self.path)==self.src,"Оригинал изменился, открой проект заново")
+        if self.key in SUPPORTED:check(extract(self.key,self.path)==self.src,"Оригинал изменился, открой проект заново")
         check(not any(p.is_symlink() or getattr(p,"is_junction",lambda:False)() for p in self.path.rglob("*")),"Ссылки внутри пакета не поддерживаются")
         base=DATA/"builds"/self.key/self.lang
         check(not base.resolve().is_relative_to(self.path),"Недопустимый путь сборки")
@@ -131,6 +131,9 @@ class Project:
         return out
 
     def patch(self,out):
+        if self.key not in SUPPORTED:
+            import adapters
+            return adapters.patch(self,out)
         code=self.lang
         q=lambda s:json.dumps(s,ensure_ascii=True)
         manifest=read(out/self.manifest)

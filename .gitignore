@@ -1,4 +1,11 @@
 .local/
 .venv/
 __pycache__/
+*.pyc
 *.log
+*.bak
+.env
+.env.*
+node_modules/
+dist/
+build/

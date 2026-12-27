@@ -42,12 +42,13 @@ def restore(key,ask):
         call("dev","unload",str(out),"--environment","local")
     if listing().get(key,{}).get("status")=="disabled":
         confirm_call(["enable",key],ask)
-    c.check(listing()[key]["status"] in ("running","idle"),"Проверь статус оригинала в Orca")
+    restored=listing().get(key,{})
+    c.check(restored.get("status") in ("running","idle") and not restored.get("isDev"),"Проверь статус оригинала в Orca")
     f.unlink()
 
 def preview(project,ask):
     key=project.key
-    c.check(key in (c.METER,c.SKILL) and c.paths().get(key)==project.path,
+    c.check(project.host=="orca" and c.paths().get(key)==project.path,
             "Нужен оригинал из локальной установки Orca")
     c.check(not state(key).exists(),"Сначала верни оригинал")
     out=project.build()
@@ -55,11 +56,14 @@ def preview(project,ask):
     c.check(info["valid"],"Сборка не прошла проверку")
     local=info["plugin"]["pluginKey"]
     items=listing()
-    c.check(local=="local."+key.split(".")[1] and local not in items and
-            items[key]["status"] in ("running","idle") and not items[key]["isDev"],
+    expected=(key,"local."+key.split(".",1)[-1])
+    c.check(local in expected and key in items and
+            items[key]["status"] in ("running","idle") and not items[key]["isDev"] and
+            (local==key or local not in items),
             "Конфликт идентификаторов или оригинал не активен")
+    note="История и настройки останутся у оригинала." if local!=key else "Локальная dev-копия временно подменит установленный плагин."
     if not ask(f"Отключить {key} и подключить {local} в режиме разработки?\n\n"
-               "История и настройки останутся у оригинала. Папка будет активна до возврата оригинала. "
+               f"{note} Папка будет активна до возврата оригинала. "
                "Изменения кода в ней могут запускаться с правами пользователя без повторного запроса.\n"+str(out)):
         return
     c.write(state(key),dict(folder=str(out),local=local))
@@ -67,7 +71,8 @@ def preview(project,ask):
         call("disable",key,"--environment","local")
         confirm_call(["dev","load",str(out)],ask)
         items=listing()
-        c.check(items[local]["status"] in ("running","idle") and items[key]["status"]=="disabled","Сборка не активировалась")
+        c.check(items[local]["isDev"] and items[local]["status"] in ("running","idle") and
+                (local==key or items[key]["status"]=="disabled"),"Сборка не активировалась")
     except Exception:
         restore(key,ask)
         raise

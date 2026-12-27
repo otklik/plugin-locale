@@ -11,22 +11,30 @@ def reveal(path):
     if sys.platform=="win32": os.startfile(path)
     else: subprocess.Popen(["open" if sys.platform=="darwin" else "xdg-open",str(path)])
 
-def profile_override(raw, values):
+def profile_override(raw, values, namespaces=None):
     marker=b"\n# Plugin Locale: dsh-context\n"
     header=b'- id: dsh-russian-lang\n  name: "@goodandready/dsh-russian-lang"\n  config:\n    overrides: '
     before,match,tail=raw.partition(marker)
     c.check(b"dsh-russian-lang" not in before,"Уже есть настройки русского пакета. Проверь конфигурацию вручную.")
+    existing={}
     if match:
         c.check(tail.startswith(header),"Блок настроек изменился")
         line,sep,rest=tail[len(header):].partition(b"\n")
         existing=json.loads(line)
-        c.check(isinstance(existing,dict) and all(k.startswith("dsh-context.") for k in existing),
+        c.check(isinstance(existing,dict) and all(isinstance(k,str) and "." in k and isinstance(v,str) for k,v in existing.items()),
                 "В блоке найдены сторонние настройки")
         c.check(marker not in rest and b"dsh-russian-lang" not in rest,"Найдены повторные настройки")
     else:
         rest=b""
-    overrides={c.DSH+"."+k:v for k,v in values.items()}
-    return before+marker+header+json.dumps(overrides,ensure_ascii=True).encode()+b"\n"+rest
+    if namespaces is None:
+        prefixes=(c.DSH+".",)
+        overrides={c.DSH+"."+k:v for k,v in values.items()}
+    else:
+        prefixes=tuple(ns+"." for ns in namespaces)
+        overrides=dict(values)
+    merged={k:v for k,v in existing.items() if not k.startswith(prefixes)}
+    merged.update(overrides)
+    return before+marker+header+json.dumps(merged,ensure_ascii=True).encode()+b"\n"+rest
 
 def replace_bytes(path,content):
     with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as tmp:
@@ -34,24 +42,44 @@ def replace_bytes(path,content):
     os.replace(tmp.name,path)
 
 def overlay(project):
-    c.check(project.key==c.DSH and project.lang=="ru","Для установки словаря нужен DSH Context и язык ru")
-    home=project.path.parents[3]
-    c.check((project.path.parent/"@goodandready/dsh-russian-lang/lib/locales.js").is_file(),"Не найден DSH Russian Lang")
-    target=home/"locales/ru/plugin-locale-context.json"
-    values={k:v for k,v in project.dst.items() if k in project.entries and project.entries[k]["source"]==project.src[k]}
-    c.check(values,"Сначала сохрани собственные переводы")
-    profile=project.path.parents[1]/"cordis.patch.yml"
+    c.check(project.host=="dsh" and project.lang=="ru","Для установки словаря нужен DSH-плагин и язык ru")
+    scoped=project.key.startswith("@")
+    node_modules=project.path.parents[1] if scoped else project.path.parent
+    profile_dir=node_modules.parent
+    home=profile_dir.parents[1]
+    c.check((node_modules/"@goodandready/dsh-russian-lang/lib/locales.js").is_file(),"Не найден DSH Russian Lang")
+    if project.key==c.DSH:
+        values={k:v for k,v in project.dst.items() if k in project.entries and project.entries[k]["source"]==project.src[k]}
+        c.check(values,"Сначала сохрани собственные переводы")
+        grouped={c.DSH:values}
+        flat={c.DSH+"."+k:v for k,v in values.items()}
+        namespaces=[c.DSH]
+        filename="plugin-locale-context.json"
+    else:
+        values={k:v for k,v in project.dst.items() if (k in project.entries and project.entries[k]["source"]==project.src[k]) or project.native.get(k)!=v}
+        c.check(values,"Нет новых или изменённых переводов для применения")
+        grouped={}
+        for full,v in values.items():
+            ns,sep,tok=full.partition(".")
+            c.check(sep and ns and tok,"Некорректный ключ DSH: "+full)
+            grouped.setdefault(ns,{})[tok]=v
+        flat=values
+        namespaces=sorted({k.partition(".")[0] for k in project.src if "." in k} | set(grouped))
+        safe=project.key.replace("@","").replace("/","-")
+        filename=f"plugin-locale-{safe}.json"
+    target=home/"locales/ru"/filename
+    profile=profile_dir/"cordis.patch.yml"
     raw=profile.read_bytes()
-    updated=profile_override(raw,values)
+    updated=profile_override(raw,flat,namespaces=namespaces)
     original=target.read_bytes() if target.exists() else None
     if target.exists():
         prev=c.read(target)
-        c.check(list(prev)==[c.DSH],"Файл занят другим словарём")
+        c.check(set(prev).issubset(set(namespaces)),"Файл занят другим словарём")
         c.write(target.with_suffix(".bak"),prev)
     c.check(profile.read_bytes()==raw,"Профиль изменился, открой заново")
     if updated!=raw:
         replace_bytes(profile.with_name("cordis.patch.yml.plugin-locale.bak"),raw)
-    c.write(target,{c.DSH:values})
+    c.write(target,grouped)
     try:
         if updated!=raw:
             c.check(profile.read_bytes()==raw,"Профиль изменился")
@@ -155,6 +183,7 @@ class App:
 
     def orca(self,restore):
         p=self.current()
+        c.check(p.host=="orca","Только для плагинов Orca")
         c.check(not self.pending and not self.job,"Заверши текущий пакет")
         def ask(text):return messagebox.askyesno("Orca",text)
         if restore:orca_host.restore(p.key,ask)
@@ -173,9 +202,16 @@ class App:
         path=filedialog.askdirectory()
         if not path:return
         p=Path(path)
-        key=next((k for k in c.SUPPORTED if (p/("package.json" if k==c.DSH else "orca-plugin.json")).exists() and
-                  c.read(p/("package.json" if k==c.DSH else "orca-plugin.json")).get("name" if k==c.DSH else "id")==k.split(".")[-1]),None)
-        c.check(key,"Для этого формата пока нет адаптера")
+        key=None
+        if (p/"orca-plugin.json").is_file():
+            m=c.read(p/"orca-plugin.json")
+            pid=m.get("id")
+            if pid:
+                pub=m.get("publisher")
+                key=f"{pub}.{pid}" if pub else f"local.{pid}"
+        elif (p/"package.json").is_file():
+            key=c.read(p/"package.json").get("name")
+        c.check(key,"В папке не найден orca-plugin.json или package.json с именем плагина")
         self.items[key]=p
         self.select.configure(values=list(self.items))
         self.select.set(key)
@@ -244,9 +280,9 @@ class App:
 
     def apply(self):
         p=self.current()
-        c.check(not self.pending and not self.job and p.lang=="ru" and p.key==c.DSH and c.paths().get(c.DSH)==p.path,
-                "Только для установленного DSH Context с языком ru. Заверши редактирование пакета.")
-        if messagebox.askyesno("DSH Context","Записать сохранённые правки в словарь и управляемый блок профиля DSH Russian Lang?"):
+        c.check(not self.pending and not self.job and p.lang=="ru" and p.host=="dsh" and c.paths().get(p.key)==p.path,
+                "Только для установленного DSH-плагина с языком ru. Заверши редактирование пакета.")
+        if messagebox.askyesno("DSH","Записать переводы плагина в словарь и управляемый блок профиля DSH Russian Lang?"):
             self.status.config(text=str(overlay(p)))
 
     def api(self,do):
@@ -256,13 +292,22 @@ class App:
         model=self.model.get()
         rows={k:p.src[k] for k in self.table.selection()}
         if do:
-            c.check(model.strip() and 0<len(rows)<=20,"Введи модель и выбери от 1 до 20 строк")
+            c.check(model.strip() and 0<len(rows)<=50,"Введи модель и выбери от 1 до 50 строк")
             if not messagebox.askyesno("Перевод",f"Отправить ключи и исходный текст {len(rows)} строк на {api.url} для модели {model}?"):return
         c.write(self.config,dict(lang=p.lang,url=api.url,model=model))
         self.status.config(text="Запрос отправлен…")
         self.job=queue.Queue()
+        glossary={}
+        if do:
+            blob=" ".join(rows.values()).casefold()
+            for k,v in p.dst.items():
+                src=p.src.get(k,"")
+                if 2<len(src)<=32 and src.casefold() in blob:
+                    glossary[src]=v
+                    if len(glossary)>=25:break
+        ctx=dict(plugin=p.key,host=p.host,glossary=glossary)
         def run():
-            try:self.job.put(api.translate(model,p.lang,rows) if do else api.models())
+            try:self.job.put(api.translate(model,p.lang,rows,context=ctx) if do else api.models())
             except Exception as e:self.job.put(e)
         def done():
             if self.job.empty():return self.r.after(100,done)
